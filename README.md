@@ -1,4 +1,4 @@
-<h1 align="center">XS-BO2-Multiplayer-PS5</h1>
+<h1 align="center">Black Ops II Multiplayer Mod Menu for PS5 (BO2)</h1>
 
 <p align="center">A <strong>Black Ops II Multiplayer</strong> mod menu for jailbroken <strong>PS5</strong> consoles. Send one file from your PC with NetCat GUI, start Multiplayer, open the menu.</p>
 
@@ -12,6 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/XyraL/XS-BO2-Multiplayer-PS5/releases">Download</a> &nbsp;·&nbsp;
+  <a href="https://xyralscripts.dev/xs-bo2-multiplayer-ps5">Website</a> &nbsp;·&nbsp;
   <a href="#how-to-inject-it">How to inject it</a> &nbsp;·&nbsp;
   <a href="#controls">Controls</a> &nbsp;·&nbsp;
   <a href="#problems">Problems</a> &nbsp;·&nbsp;
