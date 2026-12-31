@@ -6,6 +6,8 @@
 | DeadOps, which that loader is based on | MIT, see [licenses/DeadOps-MIT.txt](licenses/DeadOps-MIT.txt) | [DeadOps](https://github.com/ItsJokerZz/DeadOps), Copyright (c) 2026 ItsJokerZz |
 | `menu/` | No licence was included with the original | Jiggy Menu v4.5 by JiggyMods, changed by XyraLScripts |
 
+The scripts are compiled with [gsc-tool](https://github.com/xensik/gsc-tool) by xensik. The loader uses the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk).
+
 The GPL licence in this repository does not cover the menu scripts, which belong to their original authors. The
 menu works by replacing four of the game's own scripts, and parts of those scripts, mainly in `menu/_rank.gsc`,
 come from Black Ops II and belong to Activision and Treyarch.
