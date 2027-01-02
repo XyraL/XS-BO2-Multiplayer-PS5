@@ -14,5 +14,9 @@ come from Black Ops II and belong to Activision and Treyarch.
 
 If you are one of the authors and want something changed or removed, please open an issue.
 
+The way the menu gets into game version 1.11, by changing the game's own list of scripts, was first shown by
+SPOMEN (aban-waleed), and on PS5 by Jiggy Menu PS5 and stilton2's custom maps. The code for it here
+(`src/swap.h`, `src/records.h`) is our own.
+
 Changes to the loader are listed at the top of `src/main.c`. The menu scripts were recovered from the compiled
 console version, so names and layout differ from JiggyMods' own source. What changed is in [CHANGELOG.md](CHANGELOG.md).

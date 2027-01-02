@@ -20,7 +20,10 @@ init()
 {
     // This version is for offline, bot and private matches only.
     if ( ispublicmatch() )
+    {
+        level thread menuisoff();
         return;
+    }
 
     setdvar( "scr_killcam_time", 5 );
     setdvar( "player_meleeRange", "64" );
@@ -426,6 +429,7 @@ onplayerspawned()
                 self.menuinit = 1;
                 self welcomemessage();
                 self thread menuinit();
+                self thread saybuttons();
                 self thread revivemethread();
                 self thread closemenuondeath();
                 self.menu.backgroundinfo = self drawshader( level.icontest, -25, -100, 250, 1000, ( 0, 1, 0 ), 1, 0 );
@@ -3134,6 +3138,37 @@ unlockachieve()
         self giveachievement( trophy );
         wait 0.1;
     }
+}
+
+// Shows the host that the menu is there, with the buttons of their own controller layout.
+saybuttons()
+{
+    self endon( "disconnect" );
+    wait 2;
+
+    if ( self ishost() )
+        self iprintlnbold( "^5XyraLScripts: ^7hold ^2[{+speed_throw}] ^7and press ^2[{+melee}] ^7to open the menu" );
+}
+
+// In public matches it only says why there is no menu.
+menuisoff()
+{
+    for (;;)
+    {
+        level waittill( "connecting", player );
+
+        if ( player ishost() )
+            player thread saymenuisoff();
+    }
+}
+
+saymenuisoff()
+{
+    self endon( "disconnect" );
+    self waittill( "spawned_player" );
+    wait 3;
+    self iprintlnbold( "^5XyraLScripts: ^7the menu is off in public matches" );
+    self iprintlnbold( "^7Start an offline or private match" );
 }
 
 // True in online matches other than private ones. The menu does not start there.
