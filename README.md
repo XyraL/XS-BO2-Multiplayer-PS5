@@ -24,16 +24,16 @@
 Jiggy Menu v4.5 by JiggyMods, running on the native PS5 version of Black Ops II. For Zombies, use [XS-BO2-Zombies-PS5](https://github.com/XyraL/XS-BO2-Zombies-PS5).
 
 > [!WARNING]
-> **Offline, bot and private matches only.** Don't take it into public matches. Stay signed out of PSN. Modding online can get your account or console banned.
+> **Modding online can get your account or console banned.
 
 ## What it supports
 
 | | |
 |---|---|
 | **PS5 firmware** | 14.40 to 14.42. Others are untested |
-| **Game** | Call of Duty: Black Ops II (native PS5 version), `PPSA34502` |
+| **Game** | Call of Duty: Black Ops II (native PS5 version), `PPSA34502` & `CUSA57548` |
 | **Game version** | 1.10 (`01.010.000`) and 1.11 (`01.011.000`) |
-| **Mode** | Multiplayer: offline, bots and private matches |
+| **Mode** | Multiplayer |
 
 To check your version, highlight the game, press **Options** and choose **Information**. Not every option has been tested.
 
@@ -41,10 +41,10 @@ To check your version, highlight the game, press **Options** and choose **Inform
 
 You need a jailbroken PS5 with **kstuff** and an ELF loader on port `9021`, and a PC on the same network.
 
-1. Download `xyral-bo2-mp-v0.2.elf` from [Releases](https://github.com/XyraL/XS-BO2-Multiplayer-PS5/releases).
+1. Download `xyral-bo2-mp-v0.3-PS4.elf` from [Releases](https://github.com/XyraL/XS-BO2-Multiplayer-PS5/releases).
 2. **Close Black Ops II.**
 3. Send the file to your PS5's IP address, port `9021`, with [XyraL Toolbox](https://github.com/XyraL/XS-Toolbox/releases) or NetCat GUI.
-4. Wait for **"BO2 MP offline menu v0.2 ready"**.
+4. Wait for **"BO2 MP menu v0.3 ready"**.
 5. Open Black Ops II and go into **Multiplayer within 5 minutes**.
 6. Wait for **"Menu loaded"**, then start an offline or private match.
 7. Press **L2 + R3**.
