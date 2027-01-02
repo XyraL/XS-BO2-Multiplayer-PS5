@@ -15,6 +15,7 @@
 #include "records.h"
 
 #define LOOK_EVERY_MS    3000
+#define PS4_LOOK_EVERY_MS 25000     /* fewer reads, while the scripts are not there yet */
 #define MOST_TRIES       2
 #define MAX_ZONES        2048
 
@@ -41,6 +42,7 @@ typedef enum {
 static struct {
     pid_t      pid;
     intptr_t   base;
+    bool       is_ps4;                  /* see ps4.h */
     swap_state state;
     int        looks;
     int        tries;
@@ -62,12 +64,14 @@ static uint8_t g_room[SCAN_ROOM];
 
 static bool look_twice(uint64_t addr, void *out, size_t len)
 {
-    return game_read(swap.pid, (intptr_t)addr, out, len);
+    return (swap.is_ps4 ? ps4_read_twice : game_read)(swap.pid, (intptr_t)addr, out, len);
 }
 
 static bool look_once(uint64_t addr, void *out, size_t len)
 {
     usleep(len > 0x1000 ? 500 : 50);    /* give the PS5 some air */
+    if (swap.is_ps4)
+        return ps4_read(swap.pid, (intptr_t)addr, out, len);
     return mdbg_copyout(swap.pid, (intptr_t)addr, out, len) == 0;
 }
 
@@ -114,7 +118,7 @@ static void scan_start(int look)
     memset(g_scan.found, 0, sizeof(g_scan.found));
     g_scan.count = 0;
     g_scan.bytes = 0;
-    g_scan.looked_at = g_scan.scripts = 0;
+    g_scan.looked_at = g_scan.scripts = g_scan.other_kinds = 0;
     g_scan.read = look_once;
     g_scan.read_twice = look_twice;
     g_scan.name = script_name;
@@ -133,18 +137,24 @@ static void look_everywhere(int look)
     const size_t zones = list_zones(swap.pid, g_zones, MAX_ZONES);
     size_t own = 0;
     scan_start(look);
+    if (swap.is_ps4 && !read_spans(swap.pid))
+        return;
     for (size_t i = 0; i < zones && !has_all(&g_scan); i++) {
         if (is_in_program(&g_zones[i])) {
-            if (look == 0)
-                logmsg("reading program+0x%llx, %llu KB", (unsigned long long)(g_zones[i].start - (uint64_t)swap.base),
-                       (unsigned long long)(g_zones[i].end - g_zones[i].start) >> 10);
-            look_at(g_zones[i].start, g_zones[i].end);
+            zone_t zone = g_zones[i];
+            /* A PS4 game's memory comes in many small pieces. */
+            while (swap.is_ps4 && i + 1 < zones && g_zones[i + 1].start == zone.end && is_in_program(&g_zones[i + 1]))
+                zone.end = g_zones[++i].end;
+            if (look == 0 && own < 20)
+                logmsg("reading program+0x%llx, %llu KB", (unsigned long long)(zone.start - (uint64_t)swap.base),
+                       (unsigned long long)(zone.end - zone.start) >> 10);
+            look_at(zone.start, zone.end);
             own++;
         }
     }
-    if (own == 0)
+    if (own == 0 && !swap.is_ps4)
         look_at((uint64_t)swap.base + DATA_FROM, (uint64_t)swap.base + DATA_TO);
-    if (look % 10 == 0 || g_scan.scripts > 0)
+    if (look % 10 == 0 || g_scan.scripts > 0 || swap.is_ps4)
         logmsg("look %d: %zu mappings, %zu of the program, %llu KB read, %u names, %u of scripts, %zu of ours", look + 1,
                zones, own, (unsigned long long)(g_scan.bytes >> 10), g_scan.looked_at, g_scan.scripts, g_scan.count);
 }
@@ -210,6 +220,10 @@ static bool place_scripts(pid_t pid)
         return false;
     logmsg("asking the game for %zu bytes", len);
     const long mem = alloc_in_game(pid, (len + 0x3FFF) & ~(size_t)0x3FFF, "script memory");
+    if (swap.is_ps4 && (uint64_t)mem + len > GRAPHICS_FROM) {
+        logmsg("that is no place for scripts");
+        return false;
+    }
     uint8_t *all = mem > 0 ? calloc(1, len) : NULL;
     if (!all)
         return false;
@@ -224,8 +238,25 @@ static bool place_scripts(pid_t pid)
     return swap.is_placed;
 }
 
+static int let_go(pid_t pid)
+{
+    int result = -1;
+    for (int i = 0; i < 50 && result != 0; i++) {
+        if (i > 0)
+            usleep(10000);
+        result = sys_ptrace(PT_DETACH, pid, (caddr_t)1, 0);
+        if (result != 0 && errno == ESRCH)
+            break;                      /* there is nothing left to let go */
+    }
+    return result;
+}
+
 static patch_result change_game(pid_t pid, const found_t *list, size_t count)
 {
+    rights_back();
+    g_target.getpid_fn = 0;
+    g_target.is_ps4 = swap.is_ps4;
+    g_target.near = swap.is_ps4 && count > 0 ? list[0].now.content : 0;
     logmsg("stopping the game for a moment");
     if (sys_ptrace(PT_ATTACH, pid, 0, 0) != 0 || wait_stopped(pid, 2000) != 0) {
         logmsg("could not attach to BO2 (pid %d, errno %d)", pid, errno);
@@ -235,9 +266,9 @@ static patch_result change_game(pid_t pid, const found_t *list, size_t count)
     patch_result result = PATCH_UNTOUCHED;
     if (swap.is_placed || place_scripts(pid))
         result = change_records(pid, list, count, debug_read, debug_write, "debugger");
-    logmsg("letting it run again: %d", sys_ptrace(PT_DETACH, pid, (caddr_t)1, 0));
+    logmsg("letting it run again: %d", let_go(pid));
 
-    if (result == PATCH_UNTOUCHED && swap.is_placed) {
+    if (result == PATCH_UNTOUCHED && swap.is_placed && !swap.is_ps4) {
         /* mdbg refuses while a debugger is attached, so pause the game instead. */
         if (kill(pid, SIGSTOP) != 0) {
             logmsg("could not pause BO2 (errno %d)", errno);
@@ -267,16 +298,21 @@ static void describe(const found_t *f)
     size_t missing = 0;
     uint32_t sum = 2166136261u;
     uint8_t *own = calloc(1, f->now.size);
-    if (own && mdbg_copyout(swap.pid, (intptr_t)f->now.content, own, f->now.size) == 0) {
+    if (own && look_once(f->now.content, own, f->now.size)) {
         missing = missing_functions(own, f->now.size, script_start(f->script), script_len(f->script), names,
                                     sizeof(names));
         for (uint32_t i = 0; i < f->now.size; i++)
             sum = (sum ^ own[i]) * 16777619u;
         uint64_t magic;
         memcpy(&magic, own, sizeof(magic));
-        if (magic == GSC_MAGIC_T6) {
+        if (magic == GSC_MAGIC_T6 && (!swap.is_ps4 || is_known_script(own, f->now.size, script_name(f->script)))) {
             memcpy(swap.check[f->script], own + CHECK_AT, CHECK_LEN);
             swap.has_check[f->script] = true;
+        } else {
+            char start[2 * 0x40 + 1] = "";
+            for (size_t i = 0; i < 0x40 && i < f->now.size; i++)
+                snprintf(start + 2 * i, 3, "%02x", own[i]);
+            logmsg("it starts with %s", start);
         }
     }
     free(own);
@@ -287,6 +323,9 @@ static void describe(const found_t *f)
 
 static void log_missing(void)
 {
+    if (g_scan.other_kinds > 0)
+        logmsg("%u entries have our names, but lead to something else: it starts with %016llx", g_scan.other_kinds,
+               (unsigned long long)g_scan.other_kind);
     for (size_t script = 0; script < SCRIPT_COUNT; script++) {
         bool has = false;
         for (size_t i = 0; i < swap.count; i++)
@@ -414,7 +453,7 @@ static void log_use(void)
 }
 
 /* Call it again and again while the game runs. */
-static void swap_watch(void)
+static void watch_once(void)
 {
     if (swap.state != SWAP_LOADED || watch.len == 0 || now_ms() < watch.next)
         return;
@@ -438,6 +477,8 @@ static void swap_watch(void)
     }
     if (changes == 0 && !watch.is_undone)
         return;
+    if (swap.is_ps4 && !read_spans(swap.pid))
+        return;
     memcpy(g_list_before, g_list_now, watch.len);
     if (changes > 0)
         watch.fast_until = now_ms() + WATCH_FAST_FOR;
@@ -448,38 +489,54 @@ static void swap_watch(void)
     put_back();
 }
 
+static void swap_watch(void)
+{
+    watch_once();
+    rights_back();
+}
+
 /* ---- from the start ------------------------------------------------------------ */
 
-static void swap_start(pid_t pid, intptr_t base)
+static void swap_start(pid_t pid, intptr_t base, bool is_ps4)
 {
     memset(&swap, 0, sizeof(swap));
     memset(&watch, 0, sizeof(watch));
     swap.pid = pid;
     swap.base = base;
+    swap.is_ps4 = is_ps4;
     logmsg("pid %d: base 0x%lx, looking for the game's script list", pid, (long)base);
 }
 
 /* Looks for the entries until they are all there and stay the same, and then
    changes them. Call it again and again while it returns SWAP_LOOKING. */
-static swap_state swap_step(void)
+static swap_state look_or_change(void)
 {
     if (swap.state != SWAP_LOOKING || now_ms() < swap.next)
         return swap.state;
-    bool is_settled = swap.is_complete;
+    bool is_settled = swap.is_complete && (!swap.is_ps4 || read_spans(swap.pid));
     for (size_t i = 0; i < swap.count && is_settled; i++)
-        is_settled = is_same_record(swap.pid, &swap.record[i], &swap.record[i].now, game_read);
+        is_settled = is_same_record(swap.pid, &swap.record[i], &swap.record[i].now,
+                                    swap.is_ps4 ? ps4_read_twice : game_read);
     swap.is_complete = false;
     if (!is_settled) {
         look_everywhere(swap.looks++);
         keep_found();
         swap.is_complete = has_all(&g_scan);
-        swap.next = now_ms() + LOOK_EVERY_MS;
+        swap.next = now_ms() + (swap.is_ps4 && !swap.is_complete ? PS4_LOOK_EVERY_MS : LOOK_EVERY_MS);
         return SWAP_LOOKING;
     }
 
     if (swap.tries == 0)
         for (size_t i = 0; i < swap.count; i++)
             describe(&swap.record[i]);
+    bool is_known = true;
+    for (size_t script = 0; script < SCRIPT_COUNT && swap.is_ps4; script++) {
+        if (!swap.has_check[script])
+            logmsg("%s is not the kind of script we know", script_name(script));
+        is_known &= swap.has_check[script];
+    }
+    if (!is_known)
+        return swap.state = SWAP_FAILED;
     const patch_result result = change_game(swap.pid, swap.record, swap.count);
     if (result == PATCH_DONE) {
         swap.state = SWAP_LOADED;
@@ -492,4 +549,11 @@ static swap_state swap_step(void)
         swap.next = now_ms() + LOOK_EVERY_MS;
     }
     return swap.state;
+}
+
+static swap_state swap_step(void)
+{
+    const swap_state state = look_or_change();
+    rights_back();
+    return state;
 }

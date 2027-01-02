@@ -12,6 +12,8 @@ int kernel_set_ucred_svgid(pid_t, gid_t);
 uint64_t kernel_get_ucred_authid(pid_t);
 uint32_t kernel_get_fw_version(void);
 int kernel_set_ucred_authid(pid_t, uint64_t);
+int32_t kernel_get_ucred_caps(pid_t, uint8_t[16]);
+int32_t kernel_set_ucred_caps(pid_t, const uint8_t[16]);
 intptr_t kernel_dynlib_resolve(pid_t, uint32_t, const char *);
 intptr_t kernel_dynlib_mapbase_addr(pid_t, uint32_t);
 int kernel_get_vmem_protection(pid_t, intptr_t, size_t);

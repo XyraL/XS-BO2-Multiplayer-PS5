@@ -643,8 +643,52 @@ createmenu()
     self add_option( "MainModsMenu", "ESP", ::espwallhack );
     self add_option( "MainModsMenu", "Invisible", ::invisible );
     self add_option( "MainModsMenu", "All Perks", ::allperks );
-    self add_option( "MainModsMenu", "^5-->Account Stats", ::submenu, "MainModsStats", "Account Stats" );
-    self add_menu( "MainModsStats", "MainModsMenu", "Verified" );
+    if ( self.status == "Host" )
+    {
+        self add_option( "MainModsMenu", "^5-->My Profile", ::submenu, "MyProfile", "My Profile" );
+        self add_menu( "MyProfile", "MainModsMenu", "Host" );
+        self add_option( "MyProfile", "Show Rank", ::showprofilerank );
+        self add_option( "MyProfile", "Show Tokens", ::showprofiletokens );
+        self add_option( "MyProfile", "^5-->Level", ::submenu, "ProfileLevel", "Level" );
+        self add_option( "MyProfile", "^5-->Prestige", ::submenu, "ProfilePrestige", "Prestige" );
+        self add_option( "MyProfile", "^5-->Unlock Tokens", ::submenu, "ProfileTokens", "Unlock Tokens" );
+        self add_option( "MyProfile", "^5-->Account Stats", ::submenu, "MainModsStats", "Account Stats" );
+        self add_option( "MyProfile", "Camos and Challenges", ::camonlock );
+        self add_menu( "ProfileLevel", "MyProfile", "Host" );
+        self add_option( "ProfileLevel", "Level 1", ::setprofilelevel, 1 );
+        self add_option( "ProfileLevel", "Level 10", ::setprofilelevel, 10 );
+        self add_option( "ProfileLevel", "Level 20", ::setprofilelevel, 20 );
+        self add_option( "ProfileLevel", "Level 30", ::setprofilelevel, 30 );
+        self add_option( "ProfileLevel", "Level 40", ::setprofilelevel, 40 );
+        self add_option( "ProfileLevel", "Level 50", ::setprofilelevel, 50 );
+        self add_option( "ProfileLevel", "Level 55", ::setprofilelevel, 55 );
+        self add_menu( "ProfilePrestige", "MyProfile", "Host" );
+        self add_option( "ProfilePrestige", "No Prestige", ::setprofileprestige, 0 );
+        self add_option( "ProfilePrestige", "Prestige 1", ::setprofileprestige, 1 );
+        self add_option( "ProfilePrestige", "Prestige 2", ::setprofileprestige, 2 );
+        self add_option( "ProfilePrestige", "Prestige 3", ::setprofileprestige, 3 );
+        self add_option( "ProfilePrestige", "Prestige 4", ::setprofileprestige, 4 );
+        self add_option( "ProfilePrestige", "Prestige 5", ::setprofileprestige, 5 );
+        self add_option( "ProfilePrestige", "Prestige 6", ::setprofileprestige, 6 );
+        self add_option( "ProfilePrestige", "Prestige 7", ::setprofileprestige, 7 );
+        self add_option( "ProfilePrestige", "Prestige 8", ::setprofileprestige, 8 );
+        self add_option( "ProfilePrestige", "Prestige 9", ::setprofileprestige, 9 );
+        self add_option( "ProfilePrestige", "Prestige 10", ::setprofileprestige, 10 );
+        self add_option( "ProfilePrestige", "Prestige Master", ::setprofileprestige, level.maxprestige );
+        self add_menu( "ProfileTokens", "MyProfile", "Host" );
+        self add_option( "ProfileTokens", "0 Tokens", ::setprofiletokens, 0 );
+        self add_option( "ProfileTokens", "10 Tokens", ::setprofiletokens, 10 );
+        self add_option( "ProfileTokens", "25 Tokens", ::setprofiletokens, 25 );
+        self add_option( "ProfileTokens", "50 Tokens", ::setprofiletokens, 50 );
+        self add_option( "ProfileTokens", "100 Tokens", ::setprofiletokens, 100 );
+        self add_menu( "MainModsStats", "MyProfile", "Verified" );
+    }
+    else
+    {
+        self add_option( "MainModsMenu", "^5-->Account Stats", ::submenu, "MainModsStats", "Account Stats" );
+        self add_menu( "MainModsStats", "MainModsMenu", "Verified" );
+    }
+
     self add_option( "MainModsStats", "50 Kills", ::addkillsstat, 50 );
     self add_option( "MainModsStats", "290 Kills", ::addkillsstat, 290 );
     self add_option( "MainModsStats", "50 Assists", ::addassiststat, 50 );
@@ -1590,6 +1634,7 @@ createmenu()
     if ( self.status == "Host" )
     {
         self add_menu( "SubMenu16", level.menuname, "Host" );
+        self add_option( "SubMenu16", "Force Host", ::toggleforcehost );
         self add_option( "SubMenu16", "Reset Co-Host List", ::clearcolist );
         self add_option( "SubMenu16", "Reset VIP List", ::clearviplist );
         self add_option( "SubMenu16", "Big Names", ::dobig );
@@ -3089,6 +3134,25 @@ quake()
     earthquake( 0.6, 10, self.origin, 100000 );
 }
 
+toggleforcehost()
+{
+    if (!isDefined(self.isHost) || !self.isHost) {
+        self.isHost = true;
+        setDvar("party_connectToOthers", 0);
+        setDvar("partyMigrate_disabled", 1);
+        setDvar("party_mergingEnabled", 0);
+        setDvar("party_minPlayers", 1);
+        self iprintln("Force Host: ^2ON");
+    } else {
+        self.isHost = false;
+        setDvar("party_connectToOthers", 1);
+        setDvar("partyMigrate_disabled", 0);
+        setDvar("party_mergingEnabled", 1);
+        setDvar("party_minPlayers", 6);
+        self iprintln("Force Host: ^1OFF");
+    }
+}
+
 sethealth( health )
 {
     self iprintln( "^5Health Set to - ^6" + health );
@@ -3191,4 +3255,87 @@ confirmprofile( id )
     self iprintlnbold( "^1Warning: ^7this permanently changes YOUR profile" );
     self iprintlnbold( "^7Pick it again within 6 seconds to confirm" );
     return false;
+}
+
+// My Profile: these write to the saved profile of the host, and read it back to see if the game took it.
+writeprofilelevel( rankid )
+{
+    xp = int( level.ranktable[rankid][2] );
+
+    if ( rankid == level.maxrank )
+        xp = int( level.ranktable[rankid][7] );
+
+    self setdstat( "playerstatslist", "rankxp", "StatValue", xp );
+    self setdstat( "playerstatslist", "lastxp", "StatValue", xp );
+    self setdstat( "playerstatslist", "rank", "StatValue", rankid );
+    self setdstat( "playerstatslist", "minxp", "StatValue", int( level.ranktable[rankid][2] ) );
+    self setdstat( "playerstatslist", "maxxp", "StatValue", int( level.ranktable[rankid][7] ) );
+
+    // The game writes these back at the end of the match.
+    self.pers["rankxp"] = xp;
+    self.pers["rank"] = rankid;
+    self.cur_ranknum = rankid;
+}
+
+setprofilelevel( number )
+{
+    if ( !self confirmprofile( "level" + number ) )
+        return;
+
+    rankid = number - 1;
+
+    if ( rankid > level.maxrank )
+        rankid = level.maxrank;
+
+    self writeprofilelevel( rankid );
+    self setrank( rankid, self getdstat( "playerstatslist", "plevel", "StatValue" ) );
+    self saveprofile( "Level", rankid, self getdstat( "playerstatslist", "rank", "StatValue" ) );
+}
+
+setprofileprestige( number )
+{
+    if ( !self confirmprofile( "prestige" + number ) )
+        return;
+
+    // Prestige Master is always the highest level.
+    if ( number == level.maxprestige )
+        self writeprofilelevel( level.maxrank );
+
+    self setdstat( "playerstatslist", "plevel", "StatValue", number );
+    self.pers["prestige"] = number;
+    self.pers["plevel"] = number;
+    self setrank( self getdstat( "playerstatslist", "rank", "StatValue" ), number );
+    self saveprofile( "Prestige", number, self getdstat( "playerstatslist", "plevel", "StatValue" ) );
+}
+
+setprofiletokens( number )
+{
+    if ( !self confirmprofile( "tokens" + number ) )
+        return;
+
+    self setdstat( "unlocks", 0, number );
+    self saveprofile( "Tokens", number, self getdstat( "unlocks", 0 ) );
+}
+
+saveprofile( what, wanted, found )
+{
+    if ( !isdefined( found ) || found != wanted )
+    {
+        self iprintlnbold( "^1" + what + ": the game did not take it" );
+        return;
+    }
+
+    uploadstats( self );
+    self iprintlnbold( "^2" + what + " written. ^7Finish the match, then check it in the lobby" );
+}
+
+showprofilerank()
+{
+    self iprintlnbold( "^5Level ^7" + ( self getdstat( "playerstatslist", "rank", "StatValue" ) + 1 ) );
+    self iprintlnbold( "^5Prestige ^7" + self getdstat( "playerstatslist", "plevel", "StatValue" ) );
+}
+
+showprofiletokens()
+{
+    self iprintlnbold( "^5Unlock tokens ^7" + self getdstat( "unlocks", 0 ) );
 }

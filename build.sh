@@ -4,7 +4,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 sdk=${PS5_PAYLOAD_SDK:-/opt/ps5-payload-sdk}
 gscc=${GSCC:?Set GSCC to the path of the gscc script compiler, see docs/BUILDING.md}
-out="$here/xyral-bo2-mp-v0.2.elf"
+out="$here/xyral-bo2-mp-v0.3-PS4-TEST2.elf"
 cd "$here/src"
 "$gscc" maps/mp/gametypes/_rank.gsc "$here/menu/_rank.gsc" rank.gscbin
 for s in ambientpackage development_dvars sticky_grenade; do

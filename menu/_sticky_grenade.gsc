@@ -2075,7 +2075,11 @@ camonlock()
         self thread camochallengear( "xm8_mp" );
         self playsoundtoplayer( "mus_lau_rank_up", self );
         wait 0.5;
-        self iprintlnbold( "^6Camo/Challenge Unlocking Complete. Please wait 15 seconds to be kicked." );
+        if ( self ishost() )
+            self iprintlnbold( "^6Camos and challenges written. ^7Finish the match, then check them in the lobby" );
+        else
+            self iprintlnbold( "^6Camo/Challenge Unlocking Complete. Please wait 15 seconds to be kicked." );
+
         wait 3.5;
         self iprintlnbold( "^1You only get diamond for weapons you have unlocked." );
         wait 3.5;

@@ -31,7 +31,9 @@ static int fake_clock(clockid_t, struct timespec *);
 static int fake_open(const char *, int, ...);
 static ssize_t fake_write(int, const void *, size_t);
 static ssize_t fake_read(int, void *, size_t);
+static int fake_mdbg(const void *, const void *, void *);
 #define syscall(a, b, c, d, e) fake_syscall(a, b, c, d, e)
+#define MDBG_CALL(cmd, args, res) fake_mdbg(cmd, args, res)
 #define waitpid fake_waitpid
 #define kill fake_kill
 #define usleep fake_usleep
@@ -62,6 +64,8 @@ typedef struct {
     uint8_t *mem;
     int      prot;
     bool     is_listed, no_read, no_mdbg_write, no_debug_write;
+    int      type;
+    size_t   split;             /* the memory map shows it in two pieces */
 } seg_t;
 
 typedef struct {
@@ -73,6 +77,8 @@ typedef struct {
     seg_t       seg[16];
     int         segs;
     int         attaches;
+    const char *title;          /* of a PS4 game */
+    bool        is_down;        /* that took the console with it */
 } proc;
 
 static proc g_proc[8];
@@ -122,8 +128,32 @@ static uint8_t *mem_at(proc *p, uint64_t at)
 static seg_t *add_seg(proc *p, uint64_t start, size_t len, int prot, bool is_listed)
 {
     seg_t *s = &p->seg[p->segs++];
-    *s = (seg_t){ .start = start, .len = len, .mem = calloc(1, len), .prot = prot, .is_listed = is_listed };
+    *s = (seg_t){ .start = start, .len = len, .mem = calloc(1, len), .prot = prot, .is_listed = is_listed, .type = 1 };
     return s;
+}
+
+static uint64_t g_authid;
+
+/* What has taken down consoles before. */
+static void crash(proc *p, const char *why)
+{
+    if (p && p->title && !p->is_down) {
+        p->is_down = true;
+        printf("  the PS5 would have crashed: %s\n", why);
+    }
+}
+
+static void check_read(proc *p, uint64_t at, size_t len)
+{
+    for (uint64_t a = at; p && p->title && a < at + len;) {
+        const seg_t *s = seg_at(p, a);
+        if (!s || !s->is_listed || s->start + s->len > 0x80000000000ULL || (s->prot & (0x30 | PROT_EXEC)) ||
+            !(s->prot & PROT_READ) || (s->type != 1 && !(s->type == 4 && s->prot == 3))) {
+            crash(p, "read of memory that is not plain");
+            return;
+        }
+        a = s->start + s->len;
+    }
 }
 
 static int io(pid_t pid, uint64_t at, uint8_t *buf, size_t len, bool is_write, bool is_debug)
@@ -131,6 +161,9 @@ static int io(pid_t pid, uint64_t at, uint8_t *buf, size_t len, bool is_write, b
     proc *p = by_pid(pid);
     if (!p || p->is_attached != is_debug)
         return -1;
+    check_read(p, at, len);
+    if (is_write && !is_debug)
+        crash(p, "write without the debugger");
     for (size_t i = 0; i < len;) {
         seg_t *s = seg_at(p, at + i);
         if (!s)
@@ -150,8 +183,29 @@ static int io(pid_t pid, uint64_t at, uint8_t *buf, size_t len, bool is_write, b
     return 0;
 }
 
+static int fake_mdbg(const void *cmd, const void *args, void *res)
+{
+    struct { uint64_t type, cmd; } c;
+    struct { int32_t pid; uint64_t src, dst, len; } a;
+    struct { int32_t status; uint64_t len; } r = { 0, 0 };
+    memcpy(&c, cmd, sizeof(c));
+    memcpy(&a, args, sizeof(a));
+    g_reads++;
+    pass(2 + a.len / 2000);
+    if (g_authid != 0x4800000000000006ULL || c.type != 1 || c.cmd != 0x12)
+        return -1;
+    /* A big read comes in parts. */
+    r.len = a.len > 0x9000 ? 0x9000 : a.len;
+    r.status = r.len < a.len;
+    if (io(a.pid, a.src, (uint8_t *)(uintptr_t)a.dst, r.len, false, false) != 0)
+        return -1;
+    memcpy(res, &r, sizeof(r));
+    return 0;
+}
+
 int mdbg_copyout(pid_t pid, intptr_t at, void *out, size_t len)
 {
+    crash(by_pid(pid), "the SDK's way of reading");
     g_reads++;
     pass(3 + len / 2000);
     return io(pid, (uint64_t)at, out, len, false, false);
@@ -174,6 +228,10 @@ static long fake_syscall(long no, int req, pid_t pid, void *addr, int data)
         return -1;
     }
     pass(20);
+    if (g_authid != AUTHID_DEBUGGER) {
+        errno = EPERM;
+        return -1;
+    }
     switch (req) {
     case PT_ATTACH: p->is_attached = p->has_stop = true; p->attaches++; return 0;
     case PT_DETACH: p->is_attached = false; return 0;
@@ -264,7 +322,7 @@ int sceKernelGetAppInfo(pid_t pid, app_info_t *info)
     proc *p = by_pid(pid);
     if (!p)
         return -1;
-    strcpy(info->title_id, p->is_title ? "PPSA34502" : "CUSA00001");
+    strcpy(info->title_id, p->title ? p->title : p->is_title ? "PPSA34502" : "CUSA00001");
     return 0;
 }
 
@@ -284,14 +342,25 @@ int kernel_set_ucred_ruid(pid_t p, uid_t v) { (void)p; (void)v; return 0; }
 int kernel_set_ucred_svuid(pid_t p, uid_t v) { (void)p; (void)v; return 0; }
 int kernel_set_ucred_rgid(pid_t p, gid_t v) { (void)p; (void)v; return 0; }
 int kernel_set_ucred_svgid(pid_t p, gid_t v) { (void)p; (void)v; return 0; }
-uint64_t kernel_get_ucred_authid(pid_t p) { (void)p; return 0; }
-int kernel_set_ucred_authid(pid_t p, uint64_t v) { (void)p; (void)v; return 0; }
-intptr_t kernel_dynlib_resolve(pid_t p, uint32_t h, const char *n) { (void)p; (void)h; (void)n; return (intptr_t)GETPID_AT; }
-intptr_t kernel_dynlib_mapbase_addr(pid_t pid, uint32_t h) { (void)h; proc *p = by_pid(pid); return p ? (intptr_t)p->base : 0; }
-int kernel_get_vmem_protection(pid_t pid, intptr_t at, size_t n) { (void)n; seg_t *s = seg_at(by_pid(pid), (uint64_t)at); return s ? s->prot : -1; }
+uint64_t kernel_get_ucred_authid(pid_t p) { (void)p; return g_authid; }
+int kernel_set_ucred_authid(pid_t p, uint64_t v) { (void)p; g_authid = v; return 0; }
+static uint8_t g_caps[16];
+int32_t kernel_get_ucred_caps(pid_t p, uint8_t *v) { (void)p; memcpy(v, g_caps, 16); return 0; }
+int32_t kernel_set_ucred_caps(pid_t p, const uint8_t *v) { (void)p; memcpy(g_caps, v, 16); return 0; }
+intptr_t kernel_dynlib_resolve(pid_t pid, uint32_t h, const char *n)
+{
+    (void)h; (void)n;
+    proc *p = by_pid(pid);
+    if (p && !p->is_attached)
+        crash(p, "a look at its libraries while it runs");
+    return (intptr_t)GETPID_AT;
+}
+intptr_t kernel_dynlib_mapbase_addr(pid_t pid, uint32_t h) { (void)h; proc *p = by_pid(pid); crash(p, "a look at its libraries"); return p ? (intptr_t)p->base : 0; }
+int kernel_get_vmem_protection(pid_t pid, intptr_t at, size_t n) { (void)n; crash(by_pid(pid), "a look at its permissions"); seg_t *s = seg_at(by_pid(pid), (uint64_t)at); return s ? s->prot : -1; }
 int kernel_mprotect(pid_t pid, intptr_t at, size_t n, int prot)
 {
     (void)n;
+    crash(by_pid(pid), "a change of its permissions");
     seg_t *s = seg_at(by_pid(pid), (uint64_t)at);
     if (s)
         s->prot = prot;
@@ -321,12 +390,16 @@ int sysctl(const int *mib, unsigned n, void *out, size_t *size, const void *in, 
         for (int i = 0; i < p->segs; i++) {
             if (!p->seg[i].is_listed)
                 continue;
-            struct kinfo_vmentry e = { .kve_start = p->seg[i].start, .kve_end = p->seg[i].start + p->seg[i].len,
-                                       .kve_protection = p->seg[i].prot };
-            e.kve_structsize = (int)(offsetof(struct kinfo_vmentry, kve_rest) + 16 + (unsigned)(i % 3) * 8);
-            if (out)
-                memcpy((uint8_t *)out + used, &e, (size_t)e.kve_structsize);
-            used += (size_t)e.kve_structsize;
+            const seg_t *s = &p->seg[i];
+            const uint64_t edge[3] = { s->start, s->start + (s->split ? s->split : s->len), s->start + s->len };
+            for (int k = 0; k < (s->split ? 2 : 1); k++) {
+                struct kinfo_vmentry e = { .kve_start = edge[k], .kve_end = edge[k + 1], .kve_type = s->type,
+                                           .kve_protection = s->prot };
+                e.kve_structsize = (int)(offsetof(struct kinfo_vmentry, kve_rest) + 16 + (unsigned)(i % 3) * 8);
+                if (out)
+                    memcpy((uint8_t *)out + used, &e, (size_t)e.kve_structsize);
+                used += (size_t)e.kve_structsize;
+            }
         }
     }
     *size = used;
@@ -399,6 +472,23 @@ static proc *add_proc(pid_t pid, const char *name)
     add_seg(p, p->base + 0xA00000, 0x200000, PROT_READ, true);
     add_seg(p, p->base + DATA_AT, 0x1800000, PROT_READ | PROT_WRITE, true);
     add_seg(p, DIRECT_AT, 0x1000000, PROT_READ | PROT_WRITE, false);
+    return p;
+}
+
+/* The PS4 version: everything is in the memory map, the scripts are in a big block, and the
+   graphics chip has memory too. The program's data comes in two pieces, with the list on the
+   edge between them. */
+#define GRAPHICS_AT 0x80000100000ULL
+static proc *add_ps4(pid_t pid, const char *name, const char *title)
+{
+    proc *p = add_proc(pid, name);
+    p->title = title;
+    p->seg[3].is_listed = true;
+    p->seg[3].type = 4;
+    p->seg[2].split = 0x148C000 - DATA_AT;
+    add_seg(p, GRAPHICS_AT, 0x100000, PROT_READ | PROT_WRITE | 0x30, true)->type = 4;
+    /* Right behind the program's data, and only for the graphics chip and the game. */
+    add_seg(p, p->base + DATA_AT + 0x1800000, 0x40000, PROT_READ | PROT_WRITE | 0x30, true)->type = 4;
     return p;
 }
 
@@ -526,8 +616,17 @@ static void fresh(const char *name, void (*tick)(long))
     memset(g_told, 0, sizeof(g_told));
     memset(&swap, 0, sizeof(swap));
     memset(&g_scan, 0, sizeof(g_scan));
+    memset(&g_open, 0, sizeof(g_open));
     memset(&watch, 0, sizeof(watch));
+    memset(&g_ps4, 0, sizeof(g_ps4));
+    memset(&g_target, 0, sizeof(g_target));
+    memset(&g_rights, 0, sizeof(g_rights));
     memset(g_handled, 0, sizeof(g_handled));
+    g_authid = 0x1234;
+    memset(g_caps, 7, sizeof(g_caps));
+    g_span_count = 0;
+    g_spans_from = 0;
+    g_refusals = 0;
     g_handled_count = g_procs = 0;
     g_log_len = 0;
     g_us = g_reads = 0;
@@ -547,7 +646,9 @@ static void run(void)
     for (int i = 0; i < g_procs; i++) {
         CHECK(!g_proc[i].is_attached);
         CHECK(!g_proc[i].is_paused);
+        CHECK(!g_proc[i].is_down);
     }
+    CHECK(g_authid == 0x1234 && g_caps[3] == 7);
     printf("%-50s %6.0f s, %7llu reads, %d wrong\n", g_test, (double)g_us / 1e6, (unsigned long long)g_reads, g_failed);
     if (getenv("SHOW"))
         printf("%s\n--- told\n%s\n", g_log, g_told);
@@ -612,6 +713,23 @@ static void t_other_mode(long now)
     AT(3000, { B = add_proc(40, OTHERS); load_scripts(B, 99); keep(B); });
     AT(290000, { CHECK(differences(B) == 0); CHECK(B->attaches == 0); CHECK(!TOLD("found")); });
 }
+
+/* Other games: the log names them, and the message says why nothing happened. */
+static void t_ps4(long now)
+{
+    AT(3000, { B = add_proc(40, "eboot.bin"); B->is_title = false; load_scripts(B, 99); keep(B); });
+    AT(590000, { CHECK(differences(B) == 0); CHECK(B->attaches == 0); CHECK(!TOLD("found. Wait")); CHECK(!TOLD("Timed out")); });
+}
+
+/* The game is opened late, after something else. */
+static void t_late(long now)
+{
+    AT(3000, { B = add_proc(40, "eboot.bin"); B->is_title = false; });
+    AT(400000, { B->is_alive = false; A = add_proc(41, OURS); load_scripts(A, 99); keep(A); });
+    AT(450000, { CHECK(all_loaded(A)); CHECK(TOLD(DONE_TEXT)); A->is_alive = false; });
+}
+
+static void t_nothing(long now) { (void)now; }
 
 /* The list lies across two reads, for each of the places that an entry can break. */
 static uint64_t g_shift;
@@ -767,6 +885,163 @@ static void t_far(long now)
     AT(290000, { CHECK(differences(A) == 0); CHECK(A->attaches == 0); });
 }
 
+/* ---- the PS4 version ---- */
+
+#define PS4 "CUSA57548"
+
+/* Launcher, game, scripts. */
+static void t_ps4_new(long now)
+{
+    AT(1000, { B = add_ps4(40, "eboot.bin", PS4); });
+    AT(9000, { B->is_alive = false; A = add_ps4(41, OURS, PS4); add_noise(A); });
+    AT(30000, { CHECK(g_reads == 0); load_scripts(A, 99); keep(A); });
+    AT(70000, {
+        CHECK(all_loaded(A));
+        CHECK(TOLD("PS4 version found"));
+        CHECK(TOLD(DONE_TEXT));
+        CHECK(differences(A) > 0 && differences(A) <= SCRIPT_COUNT * 16);
+        CHECK(A->attaches == 1);
+        CHECK(g_reads < 6000);
+        CHECK(LOGGED("PS4 version, program " OURS));
+        CHECK(LOGGED("some_new_function"));
+        CHECK(!LOGGED("mdbg"));
+        A->is_alive = false;
+    });
+}
+
+/* Zombies, and the launcher: not one look at them. */
+static void t_ps4_zombies(long now)
+{
+    AT(1000, { B = add_ps4(40, "eboot.bin", PS4); load_scripts(B, 99); });
+    AT(60000, { B->is_alive = false; A = add_ps4(41, OTHERS, PS4); load_scripts(A, 99); keep(A); });
+    AT(500000, { CHECK(g_reads == 0); CHECK(differences(A) == 0); CHECK(A->attaches + B->attaches == 0); });
+}
+
+/* The same program with another title ID. */
+static void t_ps4_other_id(long now)
+{
+    AT(1000, { A = add_ps4(41, OURS, "CUSA99999"); load_scripts(A, 99); });
+    AT(60000, { CHECK(all_loaded(A)); A->is_alive = false; });
+}
+
+/* The game puts its own scripts back, and later adds a second entry for each. */
+static void t_ps4_match(long now)
+{
+    AT(1000, { A = add_ps4(41, OURS, PS4); load_scripts(A, 99); });
+    AT(60000, { CHECK(all_loaded(A)); load_map(A, true, false); CHECK(!all_loaded(A)); });
+    AT(62000, { CHECK(all_loaded(A)); CHECK(LOGGED("ours are back")); CHECK(A->attaches == 2); });
+    AT(300000, { load_map(A, true, true); });
+    AT(302000, { CHECK(all_loaded(A)); CHECK(A->attaches == 3); g_reads = 0; });
+    AT(1500000, { CHECK(g_reads < 2700);   /* each comes in two parts */
+                  CHECK(all_loaded(A)); A->is_alive = false; });
+}
+
+/* Entries that lead into graphics memory, into code or nowhere. */
+static void t_ps4_traps(long now)
+{
+    AT(1000, {
+        static const uint64_t bad[] = { GRAPHICS_AT + 0x100, 0x80000100000000ULL, 0x12345678000ULL, 0x900000 };
+        A = add_ps4(41, OURS, PS4);
+        for (size_t i = 0; i < 40; i++)
+            put_record(A, A->base + DATA_AT + 0x2000 + i * 24, bad[i % 4] + i * 0x40, 0x1000, bad[(i + 1) % 4] + i * 0x40);
+        for (size_t i = 0; i < 4; i++) {        /* our names, but they lead there */
+            const char *own = script_name(i % SCRIPT_COUNT);
+            g_text = DIRECT_AT + 0xF00000 + i * 0x100;
+            put_record(A, A->base + DATA_AT + 0x2000 + (40 + i) * 24, put(A, own, strlen(own) + 1), 0x1000, bad[i]);
+        }
+        load_scripts(A, 99);
+    });
+    AT(60000, { CHECK(all_loaded(A)); CHECK(LOGGED("graphics")); A->is_alive = false; });
+}
+
+/* Its scripts have another format: nothing changes, and the log says so. */
+static void t_ps4_format(long now)
+{
+    AT(1000, {
+        A = add_ps4(41, OURS, PS4);
+        load_scripts(A, 99);
+        for (size_t i = 0; i < SCRIPT_COUNT; i++)
+            mem_at(A, record_at(A, slot(A, i)).content)[7] = 0x1c;
+        keep(A);
+    });
+    AT(290000, { CHECK(differences(A) == 0); CHECK(A->attaches == 0); CHECK(g_reads < 12000); });
+}
+
+/* As a tester's game has it: this script has no function, only its header and its name. */
+static void make_empty(proc *p, size_t script, const char *name)
+{
+    const uint64_t at = slot(p, script);
+    record_t r = record_at(p, at);
+    uint8_t s[0x80] = {0};
+    const uint64_t magic = GSC_MAGIC_T6;
+    const uint32_t check = 0x11223344;
+    const uint16_t name_at = 0x40;
+    const size_t len = 0x40 + strlen(name) + 1;
+    memcpy(s, &magic, 8);
+    memcpy(s + CHECK_AT, &check, 4);
+    for (size_t i = 12; i < 44; i += 4)
+        s[i] = (uint8_t)len;
+    memcpy(s + 48, &name_at, 2);
+    memcpy(s + 0x40, name, len - 0x40);
+    put_record(p, at, r.name, (uint32_t)len, put(p, s, sizeof(s)));
+}
+
+static void t_ps4_empty(long now)
+{
+    AT(1000, { A = add_ps4(41, OURS, PS4); load_scripts(A, 99); make_empty(A, 1, script_name(1)); });
+    AT(60000, {
+        CHECK(record_at(A, slot(A, 1)).size == script_len(1));
+        CHECK(all_loaded(A));
+        CHECK(LOGGED("_ambientpackage.gsc: entry at") && LOGGED(", 92 bytes"));
+        CHECK(!LOGGED("not the kind of script"));
+        A->is_alive = false;
+    });
+}
+
+/* Without a function, and it says that it is another script. */
+static void t_ps4_empty_other(long now)
+{
+    AT(1000, { A = add_ps4(41, OURS, PS4); load_scripts(A, 99); make_empty(A, 1, "maps/mp/_ambientpackagf.gsc"); keep(A); });
+    AT(60000, { CHECK(differences(A) == 0); CHECK(A->attaches == 0); CHECK(LOGGED("it starts with 804753430d0a0006443322"));
+                CHECK(LOGGED("_ambientpackage.gsc is not the kind of script")); A->is_alive = false; });
+}
+
+/* The start is right, but the rest of the script is not as we know it. */
+static void t_ps4_header(long now)
+{
+    AT(1000, {
+        A = add_ps4(41, OURS, PS4);
+        load_scripts(A, 99);
+        memset(mem_at(A, record_at(A, slot(A, 0)).content) + 28, 0xFF, 4);
+        keep(A);
+    });
+    AT(60000, { CHECK(differences(A) == 0); CHECK(A->attaches == 0); CHECK(TOLD("The game was not changed"));
+                CHECK(LOGGED("not the kind of script")); A->is_alive = false; });
+}
+
+/* The scripts come late, after a few looks. */
+static void t_ps4_late(long now)
+{
+    AT(1000, { A = add_ps4(41, OURS, PS4); });
+    AT(90000, { CHECK(A->attaches == 0); load_scripts(A, 99); });
+    AT(125000, { CHECK(all_loaded(A)); CHECK(slot(A, 2) < A->base + 0x148C000 && slot(A, 3) >= A->base + 0x148C000);
+                 A->is_alive = false; });
+}
+
+/* The debugger can't write: no other way is tried. */
+static void t_ps4_no_write(long now)
+{
+    AT(1000, { A = add_ps4(41, OURS, PS4); load_scripts(A, 99); keep(A); A->seg[2].no_debug_write = true; });
+    AT(90000, { CHECK(differences(A) == 0); CHECK(TOLD("The game was not changed")); CHECK(!LOGGED("paused:"));
+                CHECK(A->attaches == MOST_TRIES); A->is_alive = false; });
+}
+
+static void t_ps4_closes(long now)
+{
+    AT(1000, { A = add_ps4(41, OURS, PS4); load_scripts(A, 99); });
+    AT(30800 + (long)g_shift * 90, { A->is_alive = false; });
+}
+
 /* One script is not in the game: nothing changes, and the log says which. */
 static void t_missing(long now)
 {
@@ -790,6 +1065,13 @@ int main(void)
     RUN(t_noise, "01.011.000 full of other data");
     RUN(t_other_mode, "only the other mode is open");
     CHECK(TOLD("Timed out waiting for BO2"));
+    CHECK(TOLD("Only Zombies was open"));
+    RUN(t_ps4, "only a PS4 game is open");
+    CHECK(TOLD("Another PS4 game was open (CUSA00001)"));
+    CHECK(LOGGED("open: CUSA00001, eboot.bin (pid 40)"));
+    RUN(t_late, "the game is opened after 6 minutes");
+    RUN(t_nothing, "nothing is open");
+    CHECK(TOLD("No game was open"));
     for (g_shift = 0; g_shift <= 32; g_shift += 8)
         RUN(t_border, "list across two reads");
     g_shift = 0;
@@ -814,6 +1096,22 @@ int main(void)
     CHECK(LOGGED("not in the game: maps/mp/"));
     for (g_shift = 0; g_shift <= 120; g_shift += 10)
         RUN(t_closes, "game closes in the middle");
+    RUN(t_ps4_new, "PS4 version: launcher, game, scripts");
+    RUN(t_ps4_zombies, "PS4 version: only Zombies");
+    CHECK(TOLD("Only Zombies was open"));
+    RUN(t_ps4_other_id, "PS4 version: another title ID");
+    RUN(t_ps4_match, "PS4 version: matches");
+    RUN(t_ps4_traps, "PS4 version: entries that lead to bad places");
+    RUN(t_ps4_format, "PS4 version: another script format");
+    CHECK(TOLD("not in this game version"));
+    CHECK(LOGGED("lead to something else: it starts with 1c000a0d43534780"));
+    RUN(t_ps4_header, "PS4 version: a script with a damaged header");
+    RUN(t_ps4_empty, "PS4 version: a script without functions");
+    RUN(t_ps4_empty_other, "PS4 version: another script without functions");
+    RUN(t_ps4_late, "PS4 version: scripts come late");
+    RUN(t_ps4_no_write, "PS4 version: debugger can't write");
+    for (g_shift = 0; g_shift <= 120; g_shift += 8)
+        RUN(t_ps4_closes, "PS4 version: game closes in the middle");
     fresh("end", NULL);
     free(g_before);
     printf("%d checks, %d wrong\n", g_checks, g_failed);

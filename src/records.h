@@ -55,6 +55,8 @@ typedef struct {
     uint64_t bytes;
     uint32_t looked_at;             /* names read */
     uint32_t scripts;               /* of them names of scripts */
+    uint32_t other_kinds;           /* have one of our names, but lead to no script */
+    uint64_t other_kind;
     char     last_script[NAME_ROOM];
 } scan_t;
 
@@ -125,9 +127,14 @@ static void scan_bytes(scan_t *scan, uint64_t addr, const uint8_t *bytes, size_t
             continue;
         const size_t script = script_named(scan, r->name);
         uint64_t magic = 0;
-        if (script < scan->name_count && scan->read_twice(r->content, &magic, sizeof(magic)) &&
-            magic == GSC_MAGIC_T6)
+        if (script >= scan->name_count || !scan->read_twice(r->content, &magic, sizeof(magic)))
+            continue;
+        if (magic == GSC_MAGIC_T6) {
             scan->found[scan->count++] = (found_t){ .at = addr + at, .now = *r, .script = script };
+        } else {
+            scan->other_kinds++;
+            scan->other_kind = magic;
+        }
     }
 }
 
@@ -195,6 +202,22 @@ static uint16_t function_table(const uint8_t *script, size_t len, uint32_t *tabl
     memcpy(table, script + 28, sizeof(*table));
     memcpy(&count, script + 52, sizeof(count));
     return magic == GSC_MAGIC_T6 && *table <= len && (size_t)count * 12 <= len - *table ? count : 0;
+}
+
+/* Whether this is the script of that name, in the format that we know. The game has some
+   without any function: those are only the 64 bytes of the header and the name. */
+static bool is_known_script(const uint8_t *script, size_t len, const char *name)
+{
+    uint32_t table;
+    uint16_t count, at;
+    const size_t name_len = strlen(name) + 1;
+    if (function_table(script, len, &table) > 0)
+        return true;
+    if (len < 0x40 + name_len)
+        return false;
+    memcpy(&count, script + 52, sizeof(count));
+    memcpy(&at, script + 48, sizeof(at));
+    return count == 0 && at <= len - name_len && strncasecmp((const char *)script + at, name, name_len) == 0;
 }
 
 static const char *function_name(const uint8_t *script, size_t len, uint32_t table, uint16_t i)

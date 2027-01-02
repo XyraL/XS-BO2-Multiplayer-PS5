@@ -18,6 +18,7 @@
  *    once to prove it can run before any game code is changed.
  *  - Game versions other than 01.010.000 get the scripts through the game's own
  *    list of scripts instead. That changes no code. See swap.h and records.h.
+ *  - The PS4 version (CUSA57548) gets them the same way, with more care. See ps4.h.
  */
 
 #include <errno.h>
@@ -47,7 +48,7 @@
 
 #include "records.h"
 
-#define LOADER_VERSION  "v0.2"
+#define LOADER_VERSION  "v0.3-PS4-TEST2"
 #define TITLE_ID        "PPSA34502"
 #define LOG_PATH        "/data/DeadOps/log-mp.txt"
 #define OLD_LOG_PATH    "/data/DeadOps/log-mp-before.txt"
@@ -61,9 +62,11 @@
 #define NID_GETPID      "HoLVWNanBBc"
 #define AUTHID_DEBUGGER 0x4800000000010003ULL
 
-#define WAIT_FOR_GAME_MS   (5 * 60 * 1000)
+#define WAIT_FOR_GAME_MS   (10 * 60 * 1000) /* until the game is opened */
+#define WAIT_FOR_LIST_MS   (5 * 60 * 1000)  /* until its scripts are found */
 #define LINGER_AFTER_MS    (60 * 1000)
 #define WAIT_FOR_START_MS  (12 * 1000)  /* leave the game alone while it starts */
+#define WAIT_PS4_START_MS  (30 * 1000)  /* the PS4 version even longer */
 #define WAIT_LAUNCHER_MS   (25 * 1000)
 #define WAIT_FOR_TEXT_MS   (30 * 1000)
 #define MAX_SEEN           64
@@ -138,6 +141,15 @@ static void notify(const char *fmt, ...)
     logmsg("%s", msg);
 }
 
+#include "ps4.h"
+
+/* What to look out for in the game that is being changed. */
+static struct {
+    bool     is_ps4;
+    uint64_t near;      /* ask for memory close to this address */
+    intptr_t getpid_fn; /* looked up once each time the PS4 version is stopped */
+} g_target;
+
 /* ---- process privileges ---------------------------------------------------- */
 
 /* Full filesystem view and root ids for this payload (the loader may start it
@@ -191,11 +203,15 @@ static int wait_stopped(pid_t pid, int timeout_ms)
 static long remote_syscall(pid_t pid, long sysno, uint64_t a1, uint64_t a2, uint64_t a3,
                            uint64_t a4, uint64_t a5, uint64_t a6)
 {
-    intptr_t getpid_fn = kernel_dynlib_resolve(pid, 0x1, NID_GETPID);
+    intptr_t getpid_fn = g_target.getpid_fn;
     if (!getpid_fn)
-        getpid_fn = kernel_dynlib_resolve(pid, 0x2001, NID_GETPID);
+        getpid_fn = kernel_dynlib_resolve(pid, g_target.is_ps4 ? 0x2001 : 0x1, NID_GETPID);
+    if (!getpid_fn)
+        getpid_fn = kernel_dynlib_resolve(pid, g_target.is_ps4 ? 0x1 : 0x2001, NID_GETPID);
     if (!getpid_fn)
         return -1;
+    if (g_target.is_ps4)
+        g_target.getpid_fn = getpid_fn;
 
     struct reg saved, r;
     if (sys_ptrace(PT_GETREGS, pid, (caddr_t)&saved, 0))
@@ -382,11 +398,13 @@ static bool debug_io(pid_t pid, int op, intptr_t addr, void *buf, size_t len)
 /* Fills memory we allocated in the game, by whichever method works. */
 static bool fill_own_memory(pid_t pid, intptr_t addr, const uint8_t *bytes, size_t len, const char *what)
 {
-    if (game_write(pid, addr, bytes, len)) {
-        logmsg("%s: written with mdbg", what);
-        return true;
+    if (!g_target.is_ps4) {
+        if (game_write(pid, addr, bytes, len)) {
+            logmsg("%s: written with mdbg", what);
+            return true;
+        }
+        logmsg("%s: mdbg write not confirmed (errno %d), trying the debugger", what, errno);
     }
-    logmsg("%s: mdbg write not confirmed (errno %d), trying the debugger", what, errno);
 
     uint8_t *check = malloc(len);
     bool ok = check != NULL;
@@ -415,9 +433,11 @@ static bool is_mapping(long addr)
 
 static long alloc_in_game(pid_t pid, size_t len, const char *what)
 {
+    static const int64_t away[3] = { -0x10000000LL, 0x10000000LL, -0x40000000LL };
     long addr = -1;
     for (int i = 0; i < 3; i++) {
-        addr = remote_syscall(pid, SYS_mmap, 0, len, PROT_READ | PROT_WRITE,
+        const uint64_t wish = g_target.near ? (g_target.near + (uint64_t)away[i]) & ~0x3FFFULL : 0;
+        addr = remote_syscall(pid, SYS_mmap, wish, len, PROT_READ | PROT_WRITE,
                               MAP_PRIVATE | MAP_ANON, (uint64_t)-1, 0);
         logmsg("%s: game returned 0x%lx for %zu bytes", what, addr, len);
         if (is_mapping(addr))
@@ -685,6 +705,9 @@ typedef enum { PROC_OTHER, PROC_LAUNCHER, PROC_UNNAMED, PROC_OURS } proc_kind;
 typedef struct {
     pid_t     pid;
     proc_kind kind;
+    bool      is_ps4;
+    char      name[20];
+    char      thread[20];
 } proc_t;
 
 /* The launcher and both modes have the same title ID, but are separate programs. */
@@ -692,11 +715,11 @@ static proc_kind kind_of(const struct kinfo_proc *info)
 {
     const char *names[] = { info->ki_comm, info->ki_tdname };
     for (int i = 0; i < 2; i++) {
-        if (strncmp(names[i], "codmp", 5) == 0)
+        if (strncasecmp(names[i], "codmp", 5) == 0)
             return PROC_OURS;
-        if (strncmp(names[i], "codzm", 5) == 0)
+        if (strncasecmp(names[i], "codzm", 5) == 0)
             return PROC_OTHER;
-        if (strncmp(names[i], "eboot", 5) == 0)
+        if (strncasecmp(names[i], "eboot", 5) == 0)
             return PROC_LAUNCHER;
     }
     return PROC_UNNAMED;
@@ -722,19 +745,79 @@ static int list_processes(proc_t *out, int max)
         if (len < 0x4C || (size_t)len > size - at)
             break;
         memcpy(&info, buf + at, (size_t)len < sizeof(info) ? (size_t)len : sizeof(info));
-        if (info.ki_pid > 1)
-            out[count++] = (proc_t){ info.ki_pid, kind_of(&info) };
+        if (info.ki_pid > 1) {
+            proc_t *p = &out[count++];
+            *p = (proc_t){ .pid = info.ki_pid, .kind = kind_of(&info) };
+            snprintf(p->name, sizeof(p->name), "%s", info.ki_comm[0] ? info.ki_comm : info.ki_tdname);
+            snprintf(p->thread, sizeof(p->thread), "%s", info.ki_tdname);
+        }
         at += (size_t)len;
     }
     free(buf);
     return count;
 }
 
-static bool is_title(pid_t pid)
+/* What was open, for the log and the message when Multiplayer never shows up. */
+static struct {
+    pid_t pid[32];
+    int   count, answers;
+    bool  has_title, has_other_mode;
+    char  other[16];
+} g_open;
+
+static void note_open(const proc_t *p, const char *title_id, bool is_bo2)
+{
+    if (strncmp(title_id, "PPSA", 4) != 0 && strncmp(title_id, "CUSA", 4) != 0)
+        return;
+    if (is_bo2) {
+        g_open.has_title = true;
+        g_open.has_other_mode |= p->kind == PROC_OTHER;
+    } else {
+        snprintf(g_open.other, sizeof(g_open.other), "%s", title_id);
+    }
+    for (int i = 0; i < g_open.count; i++)
+        if (g_open.pid[i] == p->pid)
+            return;
+    if (g_open.count < 32) {
+        g_open.pid[g_open.count++] = p->pid;
+        logmsg("open: %s, %s (pid %d)", title_id, p->name, p->pid);
+    }
+}
+
+/* Black Ops II for PS5 or PS4. The PS4 version could have another title ID in another
+   country, so a PS4 game with programs of these names counts too. Its scripts are
+   checked before anything is changed. */
+static bool is_title(proc_t *p)
 {
     app_info_t info;
     memset(&info, 0, sizeof(info));
-    return sceKernelGetAppInfo(pid, &info) == 0 && strcmp(info.title_id, TITLE_ID) == 0;
+    if (sceKernelGetAppInfo(p->pid, &info) != 0)
+        return false;
+    info.title_id[sizeof(info.title_id) - 1] = 0;
+    g_open.answers++;
+    p->is_ps4 = strcmp(info.title_id, PS4_TITLE_ID) == 0 ||
+                (strncmp(info.title_id, "CUSA", 4) == 0 && (p->kind == PROC_OURS || p->kind == PROC_OTHER));
+    const bool is_bo2 = p->is_ps4 || strcmp(info.title_id, TITLE_ID) == 0;
+    note_open(p, info.title_id, is_bo2);
+    return is_bo2;
+}
+
+static void tell_not_found(void)
+{
+    char why[128];
+    if (g_open.has_other_mode)
+        snprintf(why, sizeof(why), "Only Zombies was open. This file is for Multiplayer.");
+    else if (g_open.has_title)
+        snprintf(why, sizeof(why), "The game was open, but not its Multiplayer.");
+    else if (strncmp(g_open.other, "CUSA", 4) == 0)
+        snprintf(why, sizeof(why), "Another PS4 game was open (%s).", g_open.other);
+    else if (g_open.other[0])
+        snprintf(why, sizeof(why), "Another game was open (%s).", g_open.other);
+    else
+        snprintf(why, sizeof(why), "No game was open.");
+    if (!g_open.answers)
+        logmsg("the PS5 gave no title ID for any program");
+    notify("Timed out waiting for BO2 Multiplayer. %s", why);
 }
 
 static bool acquire_lock(void)
@@ -788,6 +871,16 @@ static void tell_result(patch_result result)
         notify("The game could not be changed and may be damaged now. Close it.");
 }
 
+static bool is_swap_done(void)
+{
+    switch (swap_step()) {
+    case SWAP_LOADED: tell_result(PATCH_DONE);      return true;
+    case SWAP_FAILED: tell_result(PATCH_UNTOUCHED); return true;
+    case SWAP_UNSURE: tell_result(PATCH_UNSURE);    return true;
+    default:          return false;
+    }
+}
+
 /* Returns true when this process is done with, loaded or not. */
 static bool load_menu(const proc_t *game, long *start)
 {
@@ -828,28 +921,62 @@ static bool load_menu(const proc_t *game, long *start)
         }
         if (game->kind == PROC_LAUNCHER && version != VERSION_KNOWN)
             return false;
-        swap_start(game->pid, base);
+        swap_start(game->pid, base, false);
         *start = now_ms();
         notify("Multiplayer found. Wait for the next message before you start a match.");
     }
-    switch (swap_step()) {
-    case SWAP_LOADED: tell_result(PATCH_DONE);      return true;
-    case SWAP_FAILED: tell_result(PATCH_UNTOUCHED); return true;
-    case SWAP_UNSURE: tell_result(PATCH_UNSURE);    return true;
-    default:          return false;
+    return is_swap_done();
+}
+
+static struct {
+    pid_t     seen;
+    proc_kind kind;
+    long      since, next;
+    int       lines;
+} g_ps4;
+
+/* The same for the PS4 version. Only its Multiplayer program is ever looked at. */
+static bool load_menu_ps4(const proc_t *game, long *start)
+{
+    const long now = now_ms();
+    /* It gets its name a moment after it starts. */
+    if (g_ps4.seen != game->pid || g_ps4.kind != game->kind) {
+        g_ps4.since = g_ps4.seen == game->pid ? g_ps4.since : now;
+        g_ps4.seen = game->pid;
+        g_ps4.kind = game->kind;
+        logmsg("pid %d: PS4 version, program %s, thread %s%s", game->pid, game->name, game->thread,
+               game->kind == PROC_OURS ? ", waiting" : ", not Multiplayer");
     }
+    if (game->kind != PROC_OURS || now - g_ps4.since < WAIT_PS4_START_MS)
+        return false;
+    if (swap.pid != game->pid) {
+        if (now < g_ps4.next)
+            return false;
+        g_ps4.next = now + LOOK_EVERY_MS;
+        const uint64_t base = read_spans(game->pid) ? first_code() : 0;
+        if (g_ps4.lines < 5 || base) {
+            g_ps4.lines++;
+            logmsg("pid %d: %zu pieces of memory, program at 0x%llx", game->pid, g_span_count, (unsigned long long)base);
+        }
+        if (!base)
+            return false;
+        swap_start(game->pid, (intptr_t)base, true);
+        *start = now_ms();
+        notify("PS4 version found. Stay in the Multiplayer menu until the next message.");
+    }
+    return is_swap_done();
 }
 
 int main(void)
 {
     escalate_self();
     mkdir("/data/DeadOps", 0777);
-    rename(LOG_PATH, OLD_LOG_PATH);
-
-    if (!acquire_lock()) {
-        notify("Already running");
+    if (!acquire_lock()) {              /* the log belongs to the other one */
+        notify("Already running. To load a new file, close the game, wait a minute and send it again.");
         return 0;
     }
+    rename(LOG_PATH, OLD_LOG_PATH);
+
     logmsg("XyraLScripts BO2 MP loader " LOADER_VERSION " started (pid %d, firmware 0x%x)", getpid(), kernel_get_fw_version());
 
     if (!scripts_ok()) {
@@ -869,14 +996,14 @@ int main(void)
         const proc_t *game = NULL;
         bool is_running = false, has_ours = false;
         for (int i = 0; i < n; i++) {
-            if (!is_title(list[i].pid))
+            if (!is_title(&list[i]))
                 continue;
             is_running = true;
             has_ours |= list[i].pid == swap.pid;
             if (list[i].kind != PROC_OTHER && !is_handled(list[i].pid) && (!game || list[i].kind > game->kind))
                 game = &list[i];
         }
-        if (game && load_menu(game, &start)) {
+        if (game && (game->is_ps4 ? load_menu_ps4 : load_menu)(game, &start)) {
             set_handled(game->pid);
             is_loaded = true;
         }
@@ -884,11 +1011,13 @@ int main(void)
         const long now = now_ms();
         if (is_running)
             last_seen = now;
-        if (!is_loaded && now - start > WAIT_FOR_GAME_MS) {
-            if (swap.pid != 0)
+        if (!is_loaded && now - start > (swap.pid != 0 ? WAIT_FOR_LIST_MS : WAIT_FOR_GAME_MS)) {
+            if (swap.pid != 0) {
                 log_missing();
-            notify(swap.pid != 0 ? "The menu's scripts are not in this game version. Please send us "
-                                   LOG_PATH : "Timed out waiting for BO2 Multiplayer");
+                notify("The menu's scripts are not in this game version. Please send us " LOG_PATH);
+            } else {
+                tell_not_found();
+            }
             break;
         }
         if (is_loaded && !is_running && now - last_seen > LINGER_AFTER_MS)
